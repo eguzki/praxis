@@ -140,6 +140,32 @@ routes:
     rate_limits: [model-limit]
 ";
 
+/// Identity plus an llm-input limiter keyed on subject and model.
+const SUBJECT_MODEL_LIMIT: &str = "plugins:
+  - name: who
+    kind: {kind}
+    hooks: [identity.resolve]
+    capabilities: [read_headers]
+  - name: per-subject-model
+    kind: ratelimit/limitador
+    hooks: [ratelimit.llm_input]
+    capabilities: [read_subject]
+    config:
+      namespace: subject-model
+      bindings:
+        subject_id: subject.id
+        model: llm.model.id
+      limits:
+        - max: 1
+          seconds: 60
+          variables: [subject_id, model]
+global:
+  authentication: [who]
+routes:
+  - llm: \"*\"
+    rate_limits: [per-subject-model]
+";
+
 /// Pre- and post-identity host limiters around a host resolver; `{deny}` is
 /// the pre limiter's extra config.
 pub(super) const HOST_LIMITERS: &str = "plugins:
@@ -437,6 +463,31 @@ async fn a_limiter_only_policy_takes_the_inference_path_and_counts_by_model() {
     assert_eq!(denied.status, 429);
     let retry: u64 = header(&denied, "Retry-After").unwrap().parse().unwrap();
     assert!(retry >= 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_llm_input_limit_keyed_on_subject_and_model_counts_each_pair() {
+    // Identity resolves before the hook, so the extensions it sees carry
+    // `subject.id`. A missing subject would deny with 401 `ratelimit.no_identity`
+    // instead of spending a counter.
+    let (_dir, path, _calls) = recorded_policy("test/rl-llm-subject", SUBJECT_MODEL_LIMIT);
+    let filter = filter(path);
+
+    assert!(matches!(
+        inference_call_as(&filter, "alice", "m1").await,
+        FilterAction::BodyDone
+    ));
+    let denied = rejection(inference_call_as(&filter, "alice", "m1").await);
+    assert_eq!(denied.status, 429, "the second alice/m1 request is over the limit");
+
+    assert!(
+        matches!(inference_call_as(&filter, "bob", "m1").await, FilterAction::BodyDone),
+        "another subject has its own counter"
+    );
+    assert!(
+        matches!(inference_call_as(&filter, "alice", "m2").await, FilterAction::BodyDone),
+        "another model has its own counter"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -798,9 +849,14 @@ async fn tool_call(filter: &PolicyFilter, user: &str) -> FilterAction {
     filter.on_request_body(&mut ctx, &mut body, true).await.unwrap()
 }
 
-/// Run an inference request for `model` through both phases.
+/// Run an inference request for `model` as `alice` through both phases.
 async fn inference_call(filter: &PolicyFilter, model: &str) -> FilterAction {
-    let mut req = request(Some("alice"));
+    inference_call_as(filter, "alice", model).await
+}
+
+/// Run an inference request for `model` as `user` through both phases.
+async fn inference_call_as(filter: &PolicyFilter, user: &str, model: &str) -> FilterAction {
+    let mut req = request(Some(user));
     req.uri = "/v1/chat/completions".parse().unwrap();
     let mut ctx = context(&req, 1);
     let action = filter.on_request(&mut ctx).await.unwrap();
