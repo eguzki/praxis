@@ -45,6 +45,7 @@ use ppe::{
     },
 };
 use praxis_core::{connectivity::CidrRange, subrequest::SubRequestConnector};
+use tracing::Instrument as _;
 
 use super::{
     assertions::{
@@ -116,6 +117,26 @@ const MIN_RESPONSE_DISPATCH_TIMEOUT: std::time::Duration = std::time::Duration::
 /// under `body_access: read_only`. See [`JsonFieldScan`].
 const USAGE_SCAN_FIELDS: &[&str] = &["usage"];
 
+/// Process-wide bound on `ratelimit.llm_output` reports settling for
+/// requests that already ended.
+///
+/// The inline report runs while the request is alive, so the listener's own
+/// limits bound how many can be in flight. A settle outlives its request and
+/// its connection, for as long as [`PolicyFilter::response_dispatch_timeout`]
+/// (twice the engine's per-plugin timeout), holding a cloned context table
+/// the whole time. Early ends are also the one case a client chooses: the
+/// gap this closes is a client hanging up to dodge the charge. So the count
+/// needs its own ceiling rather than inheriting the request path's.
+///
+/// Reaching it means that many dispatches are already parked at the timeout,
+/// so the limiter is not answering and the charge would have failed anyway.
+/// A refused settle is logged and counted rather than queued.
+const MAX_PENDING_SETTLES: usize = 256;
+
+/// Permits for [`MAX_PENDING_SETTLES`].
+static SETTLE_PERMITS: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
+    std::sync::LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(MAX_PENDING_SETTLES)));
+
 /// JSON-RPC 2.0 error code for a request object that is not valid.
 const JSON_RPC_INVALID_REQUEST: i64 = -32_600;
 
@@ -147,6 +168,62 @@ fn response_dispatch_timeout(plugin_timeout_secs: u64) -> std::time::Duration {
     std::time::Duration::from_secs(plugin_timeout_secs)
         .saturating_mul(HANDLER_BUDGETS_PER_DISPATCH)
         .max(MIN_RESPONSE_DISPATCH_TIMEOUT)
+}
+
+/// The payload every `ratelimit.llm_output` report carries.
+///
+/// The report tells the limiter what the model already spent; the tokens
+/// travel in `CompletionExtension`, so the message itself has no content.
+fn llm_output_report_payload() -> MessagePayload {
+    MessagePayload {
+        message: Message::with_content(Role::Assistant, Vec::new()),
+    }
+}
+
+/// Take one of [`MAX_PENDING_SETTLES`] slots, held for the settle's life.
+///
+/// `None` once they are all out, which logs and counts the uncharged
+/// request. Refusing beats queueing: the slots only run out when that many
+/// dispatches are parked at the timeout, so the limiter is not answering and
+/// another waiter would time out too.
+fn claim_settle_slot() -> Option<tokio::sync::OwnedSemaphorePermit> {
+    if let Ok(permit) = Arc::clone(&SETTLE_PERMITS).try_acquire_owned() {
+        return Some(permit);
+    }
+    crate::metrics::record_policy_settle_skipped("backpressure");
+    tracing::warn!(
+        target: "policy.filter",
+        pending = MAX_PENDING_SETTLES,
+        "ratelimit.llm_output not settled for a request that ended early: \
+         every settle slot is in use, so the limiter is not answering; usage is uncharged",
+    );
+    None
+}
+
+/// Log how one `ratelimit.llm_output` dispatch went.
+///
+/// Every outcome is informational. The report only observes: the request was
+/// admitted and the model has run, so a deny, an error or a timeout is logged
+/// and never enforced, and `failure_mode` does not apply. `settled` marks a
+/// report sent after its request ended, which no longer has a response to
+/// affect even in principle.
+fn log_llm_output_report(result: &Result<PipelineResult, FilterError>, settled: bool) {
+    match result {
+        Ok(result) if result.continue_processing && result.errors.is_empty() => {},
+        Ok(result) => tracing::warn!(
+            target: "policy.filter",
+            violation = ?result.violation,
+            errors = result.errors.len(),
+            settled,
+            "ratelimit.llm_output report was denied or errored; not enforced",
+        ),
+        Err(error) => tracing::warn!(
+            target: "policy.filter",
+            %error,
+            settled,
+            "ratelimit.llm_output report failed; not enforced",
+        ),
+    }
 }
 
 /// Initialization admission key for a policy's source, original contents and engine.
@@ -586,10 +663,25 @@ pub(super) enum ResponseCustomState {
 /// Response filters run in reverse, so a filter listed after `policy` sees the
 /// response first: one that removes `usage` from the body leaves every request
 /// on `missing_usage_charge`, and one that replaces the response, such as
-/// `timeout`, skips the report. These responses are never charged: event
-/// streams, non-2xx, locally generated responses, a response aborted at the
-/// buffer cap, a request that ends before the body does (such as a client
-/// disconnect), and the extra attempts of a hedged or retried call.
+/// `timeout`, skips the report.
+///
+/// A request that ends before its response body does is still charged: the
+/// client disconnects, the request is cancelled, the upstream resets or times
+/// out mid-body, or a buffered response is aborted past `max_buffer_bytes`.
+/// The model ran and billed in each, so the report goes out when the request
+/// ends, and a client cannot avoid the charge by hanging up. It carries the
+/// tokens only if the response had already reported them, which under
+/// `read_only` means a `usage` the scan saw stream past; under `read_write`
+/// the body never finished buffering, so there is nothing to read and the
+/// limiter charges `missing_usage_charge`. That report is sent after the
+/// response is gone, so it cannot affect it even in principle, and a failure
+/// is logged and dropped like any other. A request already reported when its
+/// response finished is not reported again.
+///
+/// These responses are never charged: event streams, non-2xx, locally
+/// generated responses, a request that ends before the response phase starts
+/// (the model may not have run), and the extra attempts of a hedged or
+/// retried call.
 ///
 /// A route's `fetch(name)` step runs a `metadata/http` source, which calls an
 /// endpoint whose scheme, host and port are fixed at load, through the policy
@@ -2968,24 +3060,52 @@ impl PolicyFilter {
         extensions: Extensions,
         backup: Option<PluginContextTable>,
     ) {
-        let payload = MessagePayload {
-            message: Message::with_content(Role::Assistant, Vec::new()),
-        };
-        match Box::pin(self.dispatch_response_cmf(ctx, HOOK_RATELIMIT_LLM_OUTPUT, payload, extensions)).await {
-            Ok(result) if result.continue_processing && result.errors.is_empty() => {},
-            Ok(result) => tracing::warn!(
-                target: "policy.filter",
-                violation = ?result.violation,
-                errors = result.errors.len(),
-                "ratelimit.llm_output report was denied or errored; not enforced",
-            ),
-            Err(error) => {
-                if let Some(table) = backup {
-                    state_mut(ctx).restore_table(table);
-                }
-                tracing::warn!(target: "policy.filter", %error, "ratelimit.llm_output report failed; not enforced");
-            },
+        let result = Box::pin(self.dispatch_response_cmf(
+            ctx,
+            HOOK_RATELIMIT_LLM_OUTPUT,
+            llm_output_report_payload(),
+            extensions,
+        ))
+        .await;
+        // A failed dispatch keeps the table it took, so put the copy back
+        // before anything later, `cmf.llm_output` among them, asks for it.
+        if let (Err(_), Some(table)) = (&result, backup) {
+            state_mut(ctx).restore_table(table);
         }
+        log_llm_output_report(&result, false);
+    }
+
+    /// Dispatch one `ratelimit.llm_output` report with no request context,
+    /// for a request that has already ended.
+    ///
+    /// Owns everything it needs so it can outlive the request: the engine
+    /// handle, the extensions built while the context was still live, and
+    /// the context table cloned from it. Bounded by the same
+    /// `response_dispatch_timeout` as the inline report. Nothing restores a
+    /// table here: no hook runs after this one.
+    async fn dispatch_settled_llm_output_report(
+        mgr: Arc<PolicyEngine>,
+        timeout: std::time::Duration,
+        extensions: Extensions,
+        table: Option<PluginContextTable>,
+    ) {
+        let invoke = async move {
+            let (result, _background) = Box::pin(mgr.invoke_named::<CmfHook>(
+                HOOK_RATELIMIT_LLM_OUTPUT,
+                llm_output_report_payload(),
+                extensions,
+                table,
+            ))
+            .await;
+            result
+        };
+        let outcome = tokio::time::timeout(timeout, invoke)
+            .await
+            .map_err(|_elapsed| -> FilterError {
+                format!("policy: {HOOK_RATELIMIT_LLM_OUTPUT} settle failed: hook did not finish within {timeout:?}")
+                    .into()
+            });
+        log_llm_output_report(&outcome, true);
     }
 
     /// Send the `ratelimit.llm_output` report at end of stream, with
@@ -3069,6 +3189,95 @@ impl PolicyFilter {
         let usage = scan.finish().remove("usage")?;
         let usage = serde_json::from_slice::<serde_json::Value>(&usage).ok()?;
         tokens_from_usage(&usage)
+    }
+
+    /// Settle a still-owed `ratelimit.llm_output` report for a request that
+    /// ended before its response did: the client disconnected, the request
+    /// was cancelled, the upstream reset or timed out mid-body, or a
+    /// buffered response was aborted past its cap.
+    ///
+    /// The model ran and billed in every one of those cases, so the charge
+    /// is owed; without this the budget would simply never see it, and a
+    /// client could dodge the charge by hanging up.
+    ///
+    /// Reads the armed report and re-derives none of the conditions that
+    /// armed it. `arm_llm_output_report` decided at the response head, where
+    /// the evidence was live; `ctx.upstream_reached` here is recomputed from
+    /// `ended_by_client`, which the adapters assign during this very phase.
+    ///
+    /// Runs on a detached task: the hook is synchronous, because the
+    /// pipeline can emit completion from a `Drop` on a thread with no
+    /// runtime, and the request is over so nothing may block on this. The
+    /// dispatch borrows nothing from `ctx`; every input is built here, while
+    /// the context is still live, and moved in.
+    fn settle_llm_output_at_request_end(&self, ctx: &mut HttpFilterContext<'_>) {
+        if !self.limit_llm_output || !state_mut(ctx).limits.llm_output.claim() {
+            return;
+        }
+        // Only `read_only` armed a scan, and only a `usage` that already
+        // streamed past resolves. Under `read_write` the chunks sat in the
+        // protocol's buffer, which this filter never saw, so the report goes
+        // without tokens and the limiter charges `missing_usage_charge`.
+        let completion = Self::take_usage_scan_tokens(ctx).map(|tokens| CompletionExtension {
+            tokens: Some(tokens),
+            ..CompletionExtension::default()
+        });
+        let tokens_known = completion.is_some();
+        let Some((extensions, table)) = self.settled_report_inputs(ctx, completion) else {
+            return;
+        };
+        let Some(permit) = claim_settle_slot() else {
+            return;
+        };
+        let mgr = Arc::clone(&self.mgr);
+        let timeout = self.response_dispatch_timeout;
+        crate::metrics::record_policy_settle_attempt(tokens_known);
+        // Its own child span: cloning the request span would hold the
+        // SERVER span open past the request it belongs to.
+        let span = tracing::info_span!("policy.ratelimit_llm_output.settle");
+        tokio::spawn(
+            async move {
+                // Hold the permit for the dispatch, so the bound counts
+                // active settles rather than task creation.
+                let _permit = permit;
+                Self::dispatch_settled_llm_output_report(mgr, timeout, extensions, table).await;
+            }
+            .instrument(span),
+        );
+    }
+
+    /// The owned inputs one settled report needs, read while the context is
+    /// still live: the report's extensions and a copy of the context table.
+    ///
+    /// `None` when the request can no longer be attributed to a model and an
+    /// identity, or when an earlier failed dispatch lost the table. Both
+    /// leave the usage uncharged, so both are logged and counted.
+    fn settled_report_inputs(
+        &self,
+        ctx: &HttpFilterContext<'_>,
+        completion: Option<CompletionExtension>,
+    ) -> Option<(Extensions, Option<PluginContextTable>)> {
+        let Some(extensions) = self.output_report_extensions(ctx, completion) else {
+            crate::metrics::record_policy_settle_skipped("no_model_or_identity");
+            tracing::warn!(
+                target: "policy.filter",
+                "ratelimit.llm_output not settled for a request that ended early: \
+                 the request's model or identity is unavailable; usage is uncharged",
+            );
+            return None;
+        };
+        match state(ctx).map(RequestState::clone_table) {
+            Some(Ok(table)) => Some((extensions, table)),
+            Some(Err(error)) => {
+                crate::metrics::record_policy_settle_skipped("table_lost");
+                tracing::warn!(
+                    target: "policy.filter", %error,
+                    "ratelimit.llm_output not settled for a request that ended early; usage is uncharged",
+                );
+                None
+            },
+            None => None,
+        }
     }
 
     /// Report without completion data, for a response that is replaced or
@@ -4177,6 +4386,21 @@ impl HttpFilter for PolicyFilter {
         self.delegates
             || self.request_assertions.governs(name)
             || self.credential.as_ref().is_some_and(|contract| contract.strips(name))
+    }
+
+    fn observes_request_completion(&self) -> bool {
+        // Only a policy that reports at `ratelimit.llm_output` has anything
+        // to settle. The pipeline caches this, so every other policy keeps
+        // ordinary requests off the completion-phase traversal entirely.
+        self.limit_llm_output
+    }
+
+    fn on_request_complete(&self, ctx: &mut HttpFilterContext<'_>, _status: u16) {
+        // The written status is deliberately unused: a response aborted past
+        // the buffer cap reaches the client as 500 though the upstream
+        // answered 2xx and the model billed. What is owed was decided at the
+        // response head, from the upstream's own status.
+        self.settle_llm_output_at_request_end(ctx);
     }
 
     /// Every head mode's work is guarded by request state that `on_request`

@@ -28,8 +28,9 @@ use std::{collections::HashMap, sync::atomic::Ordering};
 
 use praxis_core::config::Config;
 use praxis_test_utils::{
-    example_config_path, free_port, http_send, parse_body, parse_status, patch_yaml, start_chunked_response_backend,
-    start_proxy, start_request_counting_backend,
+    example_config_path, free_port, http_send, http_send_and_hang_up, parse_body, parse_status, patch_yaml,
+    start_chunked_response_backend, start_proxy, start_request_counting_backend, start_stalling_response_backend,
+    start_truncated_response_backend,
 };
 
 // -----------------------------------------------------------------------------
@@ -230,6 +231,80 @@ fn policy_llm_token_rate_limit_delivers_a_response_owing_no_report_byte_for_byte
     );
 }
 
+// -----------------------------------------------------------------------------
+// Requests that end early
+// -----------------------------------------------------------------------------
+
+#[test]
+fn policy_llm_token_rate_limit_settles_an_upstream_that_resets_mid_body() {
+    assert_early_end_charged(EarlyEnd::UpstreamReset, "read_write");
+}
+
+#[test]
+fn policy_llm_token_rate_limit_settles_an_upstream_that_resets_mid_body_under_read_only() {
+    assert_early_end_charged(EarlyEnd::UpstreamReset, "read_only");
+}
+
+#[test]
+fn policy_llm_token_rate_limit_settles_a_client_that_hangs_up_mid_body() {
+    assert_early_end_charged(EarlyEnd::ClientHangsUp, "read_write");
+}
+
+#[test]
+fn policy_llm_token_rate_limit_settles_a_client_that_hangs_up_mid_body_under_read_only() {
+    assert_early_end_charged(EarlyEnd::ClientHangsUp, "read_only");
+}
+
+#[test]
+fn policy_llm_token_rate_limit_settles_a_response_aborted_past_the_buffer_cap() {
+    // `read_write` buffers the response, so a body over the cap is aborted
+    // before any end of stream reaches the filter. The upstream still
+    // answered 2xx and the model still billed.
+    let oversized = format!(
+        r#"{{"model":"gpt-4o","filler":"{}","usage":{{"total_tokens":60}}}}"#,
+        "x".repeat(200_000)
+    );
+    let (backend, _hits) = start_chunked_response_backend("HTTP/1.1 200 OK", &oversized, &[64]);
+    let yaml = example_yaml_with("llm-token-rate-limit-policy.yaml", "read_write")
+        .replace("body_limits:\n", "")
+        .replace(
+            "listeners:",
+            "body_limits:\n  max_buffer_bytes: 65536\n  max_request_bytes: 8192\n\nlisteners:",
+        );
+    let proxy = start_proxy(&config_from_example_yaml(&yaml, free_port(), backend.port()));
+
+    let first = send(proxy.addr(), "gpt-4o");
+    assert_ne!(
+        parse_status(&first),
+        429,
+        "the first request is under the budget: {first}"
+    );
+    assert_eq!(
+        settled_status(proxy.addr(), "gpt-4o"),
+        429,
+        "a response aborted past the buffer cap is still charged: the upstream answered 2xx and \
+         the model billed, and with no usage read the limiter charges missing_usage_charge"
+    );
+}
+
+#[test]
+fn policy_llm_token_rate_limit_leaves_a_request_that_never_reached_the_model_uncharged() {
+    let (backend, _hits) = start_truncated_response_backend(UPSTREAM_ERROR, 20);
+    let yaml = example_yaml_with("llm-token-rate-limit-policy.yaml", "read_only")
+        .replace("\"127.0.0.1:3000\"", "\"127.0.0.1:1\"");
+    let proxy = start_proxy(&config_from_example_yaml(&yaml, free_port(), backend.port()));
+
+    for attempt in 1..=3 {
+        let raw = send(proxy.addr(), "gpt-4o");
+        assert_ne!(
+            parse_status(&raw),
+            429,
+            "attempt {attempt}: the upstream was never reached, so no report is owed and the \
+             budget must never advance: {raw}"
+        );
+    }
+}
+
 /// The response with the proxy-generated `Date` value masked, so two captures
 /// taken across a second boundary still compare byte for byte.
 fn without_date(raw: &str) -> String {
@@ -252,6 +327,89 @@ fn without_date(raw: &str) -> String {
 // -----------------------------------------------------------------------------
 // Test Utilities
 // -----------------------------------------------------------------------------
+
+/// How a request stops before its response body finishes.
+#[derive(Clone, Copy)]
+enum EarlyEnd {
+    /// The client reads the head and hangs up with the body still arriving.
+    ClientHangsUp,
+    /// The upstream stops partway through the body, without its terminator.
+    UpstreamReset,
+}
+
+/// One request ended by `end` advances the budget, so a later request is
+/// denied at `llm_input`.
+///
+/// The response body never completes, so no usage is read either way and the
+/// limiter charges the fixture's `missing_usage_charge`, the whole budget.
+/// Without the settle the request is free and the budget never moves.
+fn assert_early_end_charged(end: EarlyEnd, body_access: &str) {
+    // The cut falls before `usage`, so neither mode can have read it.
+    let cut = SIXTY_TOKENS.find("\"usage\"").expect("the fixture body carries usage") / 2;
+    let (backend, hits) = match end {
+        EarlyEnd::ClientHangsUp => start_stalling_response_backend(SIXTY_TOKENS, cut, STALL),
+        EarlyEnd::UpstreamReset => start_truncated_response_backend(SIXTY_TOKENS, cut),
+    };
+    let proxy = start_proxy(&load_example_with_body_access(free_port(), backend.port(), body_access));
+
+    let before = hits.load(Ordering::SeqCst);
+    match end {
+        EarlyEnd::ClientHangsUp => {
+            let head = http_send_and_hang_up(proxy.addr(), &chat_request("gpt-4o"));
+            assert_eq!(
+                parse_status(&head),
+                200,
+                "the upstream answered and the model ran: {head}"
+            );
+        },
+        EarlyEnd::UpstreamReset => {
+            let raw = send(proxy.addr(), "gpt-4o");
+            assert_ne!(parse_status(&raw), 429, "the first request is under the budget: {raw}");
+        },
+    }
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        before + 1,
+        "the request did reach the backend, so the model ran and billed"
+    );
+
+    assert_eq!(
+        settled_status(proxy.addr(), "gpt-4o"),
+        429,
+        "a request that ends before its response body does is still charged; without that a \
+         client could dodge the charge by hanging up"
+    );
+}
+
+/// How long the stalling backend waits before giving up on the body.
+///
+/// Only has to outlast the client's own read of the head. The backend never
+/// finishes the body afterwards, so no end of stream can reach the filters
+/// and the inline report cannot be what charges; the settle is the only path
+/// left. That also keeps the two adapters on the same scenario, since Hyper
+/// goes on reading an upstream whose client has left and Pingora does not.
+const STALL: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Longest wait for a settled report to reach the limiter.
+const SETTLE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The status of a request for `model`, retried until the budget reflects an
+/// earlier settle or [`SETTLE_WAIT`] passes.
+///
+/// A settle runs on a detached task after its request ended, so unlike the
+/// inline report it has not necessarily reached the limiter by the time the
+/// next request arrives. Returns the last status seen, so a budget that
+/// never advances fails the caller's assertion rather than this helper.
+fn settled_status(addr: &str, model: &str) -> u16 {
+    let deadline = std::time::Instant::now() + SETTLE_WAIT;
+    loop {
+        let status = parse_status(&send(addr, model));
+        if status == 429 || std::time::Instant::now() >= deadline {
+            return status;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
 
 /// With a backend answering `body`, one request is charged the fixture's
 /// `missing_usage_charge` (the whole budget), so the next is 429.
@@ -334,19 +492,21 @@ fn config_from_example_yaml(yaml: &str, proxy_port: u16, backend_port: u16) -> C
 
 /// Send a Chat Completions request for `model`.
 fn send(addr: &str, model: &str) -> String {
+    http_send(addr, &chat_request(model))
+}
+
+/// A Chat Completions request for `model`, as raw HTTP/1.1.
+fn chat_request(model: &str) -> String {
     let body = format!(r#"{{"model":"{model}","messages":[{{"role":"user","content":"hi"}}]}}"#);
-    http_send(
-        addr,
-        &format!(
-            "POST /v1/chat/completions HTTP/1.1\r\n\
-             Host: localhost\r\n\
-             Content-Type: application/json\r\n\
-             Content-Length: {}\r\n\
-             Connection: close\r\n\
-             \r\n\
-             {body}",
-            body.len(),
-        ),
+    format!(
+        "POST /v1/chat/completions HTTP/1.1\r\n\
+         Host: localhost\r\n\
+         Content-Type: application/json\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\
+         \r\n\
+         {body}",
+        body.len(),
     )
 }
 

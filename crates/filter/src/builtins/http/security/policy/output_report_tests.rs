@@ -605,8 +605,216 @@ async fn a_report_past_the_dispatch_bound_leaves_cmf_llm_output_its_table() {
 }
 
 // -----------------------------------------------------------------------------
+// Requests that end early
+// -----------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_that_ends_before_its_body_settles_the_owed_report() {
+    let (_dir, path, calls) = recorded_policy("test/or-settle-early", &token_policy("{}"));
+    let policy = read_write(filter_config(path));
+    let mut response = Head::json(200).response();
+    let mut req = request(Some("alice"));
+    req.uri = "/v1/chat/completions".parse().unwrap();
+    let mut ctx = context(&req, 1);
+    admit_with_success_head(&policy, &mut ctx, &mut response).await;
+    assert_eq!(
+        state(&ctx).unwrap().limits.llm_output,
+        OutputReport::Due,
+        "the head armed a report the body would have sent"
+    );
+
+    policy.on_request_complete(&mut ctx, 200);
+
+    assert_eq!(
+        settled_reports(&calls, 1).await,
+        ["tokens=none status=200"],
+        "the model ran and billed, so the charge is owed even though the body never ended; \
+         with no usage to read the limiter charges missing_usage_charge"
+    );
+    assert_eq!(state(&ctx).unwrap().limits.llm_output, OutputReport::Sent);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_report_already_sent_at_end_of_stream_is_not_settled_again() {
+    let (_dir, path, calls) = recorded_policy("test/or-settle-once", &token_policy("{}"));
+    let policy = read_write(filter_config(path));
+    let mut response = Head::json(200).response();
+    let mut req = request(Some("alice"));
+    req.uri = "/v1/chat/completions".parse().unwrap();
+    let mut ctx = context(&req, 1);
+    admit_with_success_head(&policy, &mut ctx, &mut response).await;
+    let mut body = None;
+    let _done = end_body(&policy, &mut ctx, Tail::buffered(WITH_USAGE), &mut body).await;
+
+    policy.on_request_complete(&mut ctx, 200);
+
+    assert_eq!(
+        settled_reports(&calls, 2).await,
+        ["tokens=60 status=200"],
+        "a client that leaves just as the response completes must not be charged twice"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_owing_no_report_settles_nothing_when_it_ends_early() {
+    let cases = [
+        ("non-2xx", Head::json(500)),
+        (
+            "event stream",
+            Head::json(200).with("content-type", "text/event-stream"),
+        ),
+        ("answered locally", Head::json(200).local()),
+    ];
+    for (label, head) in cases {
+        let (_dir, path, calls) = recorded_policy("test/or-settle-not-due", &token_policy("{}"));
+        let policy = read_write(filter_config(path));
+        let mut response = head.response();
+        let mut req = request(Some("alice"));
+        req.uri = "/v1/chat/completions".parse().unwrap();
+        let mut ctx = context(&req, 1);
+        admit(&policy, &mut ctx).await;
+        ctx.upstream_reached = !label.starts_with("answered");
+        ctx.response_header = Some(&mut response);
+        let _head = policy.on_response(&mut ctx).await.unwrap();
+
+        policy.on_request_complete(&mut ctx, 200);
+
+        assert_eq!(settled_reports(&calls, 1).await, Vec::<String>::new(), "{label}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_policy_that_reports_observes_request_completion() {
+    let (_dir, token_path, _calls) = recorded_policy("test/or-observes-token", &token_policy("{}"));
+    let (_dir2, input_path, _calls2) =
+        recorded_policy("test/or-observes-input", &LLM_INPUT_LIMITER.replace("{deny}", "{}"));
+
+    assert!(
+        filter(token_path).observes_request_completion(),
+        "a token limiter has a report to settle"
+    );
+    assert!(
+        !filter(input_path).observes_request_completion(),
+        "a policy with no ratelimit.llm_output hook must keep every request off the \
+         completion-phase traversal the pipeline would otherwise switch on"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_only_settle_carries_the_usage_the_stream_already_delivered() {
+    let (_dir, path, calls) = recorded_policy("test/or-settle-read-only", &token_policy("{}"));
+    let policy = PolicyFilter::new(filter_config(path), None).unwrap();
+    let mut response = Head::json(200).response();
+    let mut req = request(Some("alice"));
+    req.uri = "/v1/chat/completions".parse().unwrap();
+    let mut ctx = context(&req, 1);
+    admit_with_success_head(&policy, &mut ctx, &mut response).await;
+    // The whole document streams past, then the request dies before the
+    // end-of-stream call the report would normally have used.
+    let mut chunk = Some(Bytes::from_static(WITH_USAGE.as_bytes()));
+    let _action = policy.on_response_body(&mut ctx, &mut chunk, false).await.unwrap();
+
+    policy.on_request_complete(&mut ctx, 200);
+
+    assert_eq!(
+        settled_reports(&calls, 1).await,
+        ["tokens=60 status=200"],
+        "the scan already held usage, so the settle charges what the model actually spent \
+         rather than falling back to missing_usage_charge"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_write_settle_goes_without_tokens() {
+    let (_dir, path, calls) = recorded_policy("test/or-settle-read-write", &token_policy("{}"));
+    let policy = read_write(filter_config(path));
+    let mut response = Head::json(200).response();
+    let mut req = request(Some("alice"));
+    req.uri = "/v1/chat/completions".parse().unwrap();
+    let mut ctx = context(&req, 1);
+    admit_with_success_head(&policy, &mut ctx, &mut response).await;
+    ctx.response_body_mode = BodyMode::StreamBuffer { max_bytes: None };
+    let mut chunk = Some(Bytes::from_static(WITH_USAGE.as_bytes()));
+    let _action = policy.on_response_body(&mut ctx, &mut chunk, false).await.unwrap();
+
+    policy.on_request_complete(&mut ctx, 200);
+
+    assert_eq!(
+        settled_reports(&calls, 1).await,
+        ["tokens=none status=200"],
+        "read_write arms no scan: the chunks it saw belong to the protocol's buffer, which the \
+         aborted response never froze, so there is no usage to report and the limiter charges \
+         missing_usage_charge"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_settle_keys_on_the_upstream_head_not_the_status_the_client_saw() {
+    let (_dir, path, calls) = recorded_policy("test/or-settle-aborted", &token_policy("{}"));
+    let policy = read_write(filter_config(path));
+    let mut response = Head::json(200).response();
+    let mut req = request(Some("alice"));
+    req.uri = "/v1/chat/completions".parse().unwrap();
+    let mut ctx = context(&req, 1);
+    admit_with_success_head(&policy, &mut ctx, &mut response).await;
+
+    // A response aborted past the buffer cap reaches the client as a 500
+    // though the upstream answered 2xx and the model billed.
+    policy.on_request_complete(&mut ctx, 500);
+
+    assert_eq!(
+        settled_reports(&calls, 1).await,
+        ["tokens=none status=200"],
+        "what is owed was decided at the response head from the upstream's own status, so the \
+         status written to the client neither suppresses the charge nor replaces the reported one"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_table_settles_nothing_instead_of_starting_a_fresh_one() {
+    let (_dir, path, calls) = recorded_policy("test/or-settle-lost-table", &token_policy("{}"));
+    let policy = read_write(filter_config(path));
+    let mut response = Head::json(200).response();
+    let mut req = request(Some("alice"));
+    req.uri = "/v1/chat/completions".parse().unwrap();
+    let mut ctx = context(&req, 1);
+    admit_with_success_head(&policy, &mut ctx, &mut response).await;
+    state_mut(&mut ctx).take_table().expect("the check left a table");
+
+    policy.on_request_complete(&mut ctx, 200);
+
+    assert_eq!(
+        settled_reports(&calls, 1).await,
+        Vec::<String>::new(),
+        "a settle on a fresh table would find no limiter context"
+    );
+    assert_eq!(
+        state(&ctx).unwrap().limits.llm_output,
+        OutputReport::Sent,
+        "the report was claimed, then dropped"
+    );
+}
+
+// -----------------------------------------------------------------------------
 // Test Utilities
 // -----------------------------------------------------------------------------
+
+/// Every report the limiter has recorded once `count` of them have arrived,
+/// or once the wait runs out.
+///
+/// A settled report runs on a detached task, so unlike every inline path it
+/// has not necessarily reached the limiter by the time the hook returns.
+/// Tests expecting none still pay the full wait, so a report that should not
+/// exist has every chance to show up.
+async fn settled_reports(calls: &Calls, count: usize) -> Vec<String> {
+    for _ in 0..200_u32 {
+        if reports(calls).len() >= count {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    reports(calls)
+}
 
 /// The token limiter policy, with `limiter_config` as the limiter's config.
 fn token_policy(limiter_config: &str) -> String {

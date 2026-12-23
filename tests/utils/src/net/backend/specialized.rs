@@ -295,6 +295,84 @@ pub fn start_chunked_response_backend(
     (guard, hits)
 }
 
+/// Start a backend whose 200 response stops partway through its body: it
+/// writes a chunked head and the frames of `body` up to `cut`, then resets
+/// the connection without the terminating frame.
+///
+/// Models an upstream that resets or times out mid-body. The proxy has
+/// already committed a 2xx head downstream, so the model ran and billed,
+/// but no end-of-stream ever reaches the response filters.
+///
+/// # Panics
+///
+/// Panics if the server fails to bind.
+pub fn start_truncated_response_backend(body: &str, cut: usize) -> (BackendGuard, Arc<AtomicUsize>) {
+    let head = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+        .to_owned();
+    // Every frame before the cut, and none of the terminator.
+    let frames: Vec<Vec<u8>> = chunked_frames(body, &[cut])
+        .into_iter()
+        .take_while(|frame| !frame.starts_with(b"0\r\n"))
+        .take(1)
+        .collect();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&hits);
+    let guard = spawn_tcp_server_with_shutdown(move |mut stream| {
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        stream.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+        let _request = read_request_fully(&mut stream);
+        counter.fetch_add(1, Ordering::SeqCst);
+        let _sent = stream.write_all(head.as_bytes());
+        for frame in &frames {
+            let _sent = stream.write_all(frame);
+        }
+        // Dropping the stream here closes it with the chunked body still
+        // open. An unterminated chunked body is a framing error however the
+        // close arrives, so the proxy ends the exchange without ever
+        // handing its filters an end of stream.
+    });
+    (guard, hits)
+}
+
+/// Start a backend whose 200 response sends its head and the first `cut`
+/// bytes of `body`, stalls for `stall`, and then closes without ever
+/// finishing the body.
+///
+/// The stall gives a client time to hang up mid-body, after the proxy has
+/// committed the 2xx head and the model has billed. Not finishing afterwards
+/// is what keeps the scenario the same on both protocol adapters: Pingora
+/// ends the request as soon as the client goes, while Hyper keeps reading
+/// the upstream, so an upstream that completed would let Hyper reach end of
+/// stream and take an entirely different path.
+///
+/// # Panics
+///
+/// Panics if the server fails to bind.
+pub fn start_stalling_response_backend(body: &str, cut: usize, stall: Duration) -> (BackendGuard, Arc<AtomicUsize>) {
+    let head = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+        .to_owned();
+    let first = chunked_frames(body, &[cut]).into_iter().next();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&hits);
+    let guard = spawn_tcp_server_with_shutdown(move |mut stream| {
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        stream
+            .set_write_timeout(Some(stall.saturating_add(Duration::from_secs(5))))
+            .unwrap();
+        let _request = read_request_fully(&mut stream);
+        counter.fetch_add(1, Ordering::SeqCst);
+        let _sent = stream.write_all(head.as_bytes());
+        if let Some(frame) = first.as_ref() {
+            let _sent = stream.write_all(frame);
+        }
+        std::thread::sleep(stall);
+        // Dropping the stream leaves the chunked body unterminated.
+    });
+    (guard, hits)
+}
+
 /// `body` as chunked-encoding frames with a boundary at each offset in
 /// `cuts`, plus the terminating frame. Empty ranges are skipped so clamped
 /// cuts cannot produce a zero-length data chunk, which would read as the

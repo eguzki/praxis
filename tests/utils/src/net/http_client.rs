@@ -29,6 +29,32 @@ pub fn http_send(addr: &str, request: &str) -> String {
     response
 }
 
+/// Send a request, read only the response head, then hang up mid-body.
+///
+/// Returns the head the client did receive. Dropping the stream while the
+/// body is still arriving is what a client leaving early looks like to the
+/// proxy: the response head is already committed downstream, so an upstream
+/// that answered 2xx has run and billed, but the body never completes.
+///
+/// # Panics
+///
+/// Panics if the TCP connection or write fails.
+pub fn http_send_and_hang_up(addr: &str, request: &str) -> String {
+    let mut stream = tcp_connect(addr);
+    stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    stream.write_all(request.as_bytes()).unwrap();
+    let mut data = Vec::new();
+    let mut buf = [0_u8; 512];
+    // Stop at the end of the head, leaving the body unread, then drop.
+    while !data.windows(4).any(|window| window == b"\r\n\r\n") {
+        match read_chunk(&mut stream, &mut buf, None) {
+            Ok(0) | Err(_) => break,
+            Ok(count) => data.extend_from_slice(&buf[..count]),
+        }
+    }
+    String::from_utf8_lossy(&data).into_owned()
+}
+
 /// Longest wait for the server to close a connection it said it would close.
 const SERVER_CLOSE_WAIT: Duration = Duration::from_secs(1); // 1 s
 

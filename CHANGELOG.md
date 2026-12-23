@@ -113,11 +113,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   2xx responses that are not event streams, and never changes the response.
   Under `body_access: read_write` it reads `usage` from the buffered
   response; under `read_only` it reads the same field incrementally as the
-  response streams through instead, without buffering it (#1853). Uncharged,
-  for now: event streams, a request that ends before its response body does
-  (such as a client disconnect), a response aborted at the buffer cap
-  (`read_write`, or `read_only` when a neighbor buffers the response), and
-  extra hedge or retry attempts.
+  response streams through instead, without buffering it (#1853). A request
+  that ends before its response body does is charged too: a client
+  disconnect, a cancelled request, an upstream that resets or times out
+  mid-body, and a response aborted at the buffer cap (#1856). The model ran
+  and billed in each, so a client can no longer avoid the charge by hanging
+  up. That report carries the tokens only when the response had already
+  reported them, and otherwise the limiter charges `missing_usage_charge`;
+  it is sent once the response is gone, so it cannot affect it. Uncharged,
+  for now: event streams, a request that ends before the response phase
+  starts, and extra hedge or retry attempts.
 - Filters can submit background work through `HttpFilterContext.job_handle`
   on listeners with `job_queue` (#807). Use `submit` for fire-and-forget work
   or `submit_tracked` for a receipt with the job ID and a single result.

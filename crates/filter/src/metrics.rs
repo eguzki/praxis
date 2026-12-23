@@ -44,6 +44,14 @@ const CLOUD_EVENTS_PUBLISH_DURATION_SECONDS: &str = "praxis_cloud_events_publish
 /// Counter for `CloudEvents` events skipped before publication.
 const CLOUD_EVENTS_SKIPPED_TOTAL: &str = "praxis_cloud_events_skipped_total";
 
+#[cfg(feature = "policy-engine")]
+/// Counter for `ratelimit.llm_output` reports settled after their request ended.
+const POLICY_SETTLE_ATTEMPTS_TOTAL: &str = "praxis_policy_llm_output_settle_attempts_total";
+
+#[cfg(feature = "policy-engine")]
+/// Counter for owed `ratelimit.llm_output` settles that never dispatched.
+const POLICY_SETTLE_SKIPPED_TOTAL: &str = "praxis_policy_llm_output_settle_skipped_total";
+
 /// Request-head direction label value (`on_request_head`).
 ///
 /// A distinct phase from [`PHASE_REQUEST`] so the pre-pre-read head pass is
@@ -168,6 +176,23 @@ pub(crate) fn record_cloud_events_attempt() {
 /// Record an event skipped before an outbound publication attempt.
 pub(crate) fn record_cloud_events_skipped(reason: &'static str) {
     counter!(CLOUD_EVENTS_SKIPPED_TOTAL, "reason" => reason).increment(1);
+}
+
+#[cfg(feature = "policy-engine")]
+/// Record one `ratelimit.llm_output` report dispatched for a request that
+/// ended before its response did. `tokens_known` separates a settle that
+/// carries the model's own usage from one the limiter charges
+/// `missing_usage_charge` for.
+pub(crate) fn record_policy_settle_attempt(tokens_known: bool) {
+    let tokens = if tokens_known { "known" } else { "missing" };
+    counter!(POLICY_SETTLE_ATTEMPTS_TOTAL, "tokens" => tokens).increment(1);
+}
+
+#[cfg(feature = "policy-engine")]
+/// Record an owed `ratelimit.llm_output` settle that never dispatched. Each
+/// one is a request whose tokens the budget will never see.
+pub(crate) fn record_policy_settle_skipped(reason: &'static str) {
+    counter!(POLICY_SETTLE_SKIPPED_TOTAL, "reason" => reason).increment(1);
 }
 
 // -----------------------------------------------------------------------------

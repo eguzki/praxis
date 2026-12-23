@@ -22,14 +22,15 @@ pub use backend::{
     start_header_echo_backend, start_hop_by_hop_response_backend, start_keepalive_backend,
     start_keepalive_poison_backend, start_malicious_response_header_backend, start_payload_response_backend,
     start_recording_backend, start_request_counting_backend, start_reserved_header_response_backend,
-    start_response_header_backend, start_reused_connection_kill_backend, start_slow_backend, start_stateful_backend,
-    start_tagged_header_echo_backend, start_uri_echo_backend, start_websocket_echo_backend,
+    start_response_header_backend, start_reused_connection_kill_backend, start_slow_backend,
+    start_stalling_response_backend, start_stateful_backend, start_tagged_header_echo_backend,
+    start_truncated_response_backend, start_uri_echo_backend, start_websocket_echo_backend,
 };
 pub(crate) use http_client::try_http_send_on_connection_until;
 pub use http_client::{
     GrpcCallResult, h2c_get, h2c_get_absolute, h2c_get_authority_only, h2c_grpc_call, http_delete, http_get,
-    http_get_retry, http_get_v6, http_post, http_put_json, http_send, http_send_on_connection, json_post, parse_body,
-    parse_header, parse_header_all, parse_status,
+    http_get_retry, http_get_v6, http_post, http_put_json, http_send, http_send_and_hang_up, http_send_on_connection,
+    json_post, parse_body, parse_header, parse_header_all, parse_status,
 };
 pub use http1::{H1Completion, H1Response, assert_buffered_response_rejected, read_h1_response};
 pub use http2::{
